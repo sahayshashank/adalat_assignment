@@ -1,0 +1,75 @@
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: postgresql://adalat:adalat@db:5432/adalat
+    ML_BASE_URL: http://mock-ml:8080
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: adalat
+      POSTGRES_PASSWORD: adalat
+      POSTGRES_DB: adalat
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro   # applied on first start
+    healthcheck:
+      # -h 127.0.0.1: during first-start init Postgres listens on its socket only, so this
+      # stays unhealthy until schema.sql has been applied.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U adalat -d adalat"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mock-ml:
+    <<: *app
+    command: uvicorn mock_ml.main:app --host 0.0.0.0 --port 8080
+    ports: ["8080:8080"]
+    healthcheck: &http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    <<: *app
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000
+    ports: ["8000:8000"]
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+    depends_on:
+      db: { condition: service_healthy }
+      mock-ml: { condition: service_healthy }
+
+  # Two replicas to show horizontal scaling: they share the job queue and the 10 ML slots.
+  worker:
+    <<: *app
+    command: python -m worker.main
+    deploy:
+      replicas: 2
+    stop_grace_period: 15s
+    depends_on:
+      db: { condition: service_healthy }
+      mock-ml: { condition: service_healthy }
+
+  # Run with: docker compose run --rm tests
+  tests:
+    <<: *app
+    build:
+      context: .
+      args: { INSTALL_DEV: "true" }
+    profiles: [test]
+    environment:
+      DATABASE_URL: postgresql://adalat:adalat@db:5432/adalat
+      ML_BASE_URL: http://mock-ml:8080
+      API_BASE_URL: http://api:8000
+    command: pytest -v tests
+    depends_on:
+      api: { condition: service_healthy }
+      worker: { condition: service_started }
+
+volumes:
+  pgdata:
